@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Drone search-and-rescue photo monitor. S3 (raw/) -> SQS (+DLQ) -> Lambda (container image,
+  Rekognition or ONNX YOLO) -> DynamoDB + S3 (annotated/) + SNS email. Uses the AWS Academy LabRole.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: ECR image for the Lambda (deploy.sh fills it in)
+  AlertEmail:
+    Type: String
+    Description: Email address that receives the alerts (confirm the SNS subscription email)
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, x86_64]
+  Detector:
+    Type: String
+    Default: rekognition
+    AllowedValues: [rekognition, onnx]
+  Tiles:
+    Type: String
+    Default: '1'
+    AllowedValues: ['1', '2', '3']
+  MinConfidence:
+    Type: String
+    Default: '50'
+    Description: Minimum confidence, 0-100
+  Alerts:
+    Type: String
+    Default: 'on'
+    AllowedValues: ['on', 'off']
+  PersonClasses:
+    Type: String
+    Default: '0'
+    Description: ONNX model class ids for "person" (COCO 0; VisDrone 0,1)
+  MaxConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    Description: Maximum concurrent Lambdas reading the queue (backpressure on Rekognition)
+
+Resources:
+  PhotosDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: drone-photos-dlq
+      MessageRetentionPeriod: 1209600
+
+  PhotosQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: drone-photos
+      VisibilityTimeout: 360                 # at least 6x the Lambda timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PhotosDLQ.Arn
+        maxReceiveCount: 3
+
+  PhotosQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref PhotosQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowS3ToSendEvents
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt PhotosQueue.Arn
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:aws:s3:::drone-sar-${AWS::AccountId}'
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+
+  PhotosBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: PhotosQueuePolicy             # S3 checks it can write to the queue when saving the notification
+    Properties:
+      BucketName: !Sub 'drone-sar-${AWS::AccountId}'
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Queue: !GetAtt PhotosQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: raw/                # annotated/ never triggers the pipeline
+
+  DetectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: drone-detections
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: mission
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: mission
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: drone-alerts
+
+  AlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: drone-processor
+      PackageType: Image
+      Code:
+        ImageUri: !Ref ImageUri
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole'
+      Architectures: [!Ref Architecture]
+      MemorySize: 3008
+      Timeout: 60
+      Environment:
+        Variables:
+          TABLE: !Ref DetectionsTable
+          TOPIC_ARN: !Ref AlertsTopic
+          DETECTOR: !Ref Detector
+          TILES: !Ref Tiles
+          MIN_CONF: !Ref MinConfidence
+          ALERTS: !Ref Alerts
+          PERSON_CLASSES: !Ref PersonClasses
+
+  ProcessorQueueTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt PhotosQueue.Arn
+      FunctionName: !Ref ProcessorFunction
+      BatchSize: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: !Ref MaxConcurrency
+
+Outputs:
+  BucketName:
+    Value: !Ref PhotosBucket
+  QueueUrl:
+    Value: !Ref PhotosQueue
+  DeadLetterQueueUrl:
+    Value: !Ref PhotosDLQ
+  TableName:
+    Value: !Ref DetectionsTable
+  TopicArn:
+    Value: !Ref AlertsTopic
+  FunctionName:
+    Value: !Ref ProcessorFunction
