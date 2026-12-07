@@ -119,4 +119,5 @@ aws ecr delete-repository --repository-name drone-sar --force
 aws ecr delete-repository --repository-name smoke-test --force
 aws lambda delete-function --function-name smoke-test
 ```
-
+## Modelo entrenado
+https://huggingface.co/Pigrux/yolo_heridal/blob/main/README.md
